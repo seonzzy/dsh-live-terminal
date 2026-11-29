@@ -73,14 +73,18 @@ const IDLE_MS = 400;
  *  transcript is handed back without a prompt. Six windows at 400ms is the
  *  same 2.4s of patience the old 2 × 1200ms gave. */
 const PROMPT_GRACE_WINDOWS = 6;
-/** Quiet windows after which a wait gives up even with no recognizable prompt:
- *  the command printed nothing and something is wrong with the anchor.
+/** Quiet windows after which a wait gives up even with no recognizable prompt.
  *
  * This is the budget a SLOW-STARTING command lives on — `npm install`,
- * `cargo build`, `git fetch`, or anything that thinks before it speaks. Eighteen
- * windows at 400ms preserves the 7.2s of silence the old 6 × 1200ms allowed, so
- * shortening the window does not start abandoning those commands. */
-const SILENT_GIVE_UP_WINDOWS = 18;
+ * `cargo build`, `git fetch`, or anything that thinks before it speaks. It was
+ * 7.2s (6 × 1200ms), which a dependency resolve or a cold compile routinely
+ * exceeds; the wait then returned while the command was still thinking, and the
+ * caller got its echo alone. The overall `waitMs` budget (30s by default) is
+ * the honest ceiling here, so this only exists to stop a wait whose prompt
+ * could never be recognised — not to cut a slow command short.
+ *
+ * 75 × 400ms = 30s, matching the default wait budget. */
+const SILENT_GIVE_UP_WINDOWS = 75;
 /** Quiet window after the last geometry change before the PTY is really resized. */
 const RESIZE_SETTLE_MS = 120;
 /** Longest single wait, whatever the caller asks for. */
@@ -1536,7 +1540,15 @@ function sliceProduced(text, anchor, command) {
     const wrapped = wrappedEchoEnd(text, command);
     if (wrapped >= 0) return text.slice(wrapped);
   }
-  return sliceAfterAnchor(text, anchor);
+  /* The echo and the prompt row can BOTH have scrolled out of the buffer: a
+   * command whose output is longer than the retained history leaves nothing to
+   * anchor on, and slicing from the last surviving prompt row yields an empty
+   * string. Returning the whole retained screen is worse than perfect but far
+   * better than nothing — the caller sees the newest rows instead of an empty
+   * result. */
+  const anchored = sliceAfterAnchor(text, anchor);
+  if (anchored.trim() !== '') return anchored;
+  return text;
 }
 
 /**
