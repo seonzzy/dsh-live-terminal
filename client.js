@@ -336,6 +336,12 @@ window.__ModuleLoader__.load({
        * `screen` frame — the entire current screen — would be dropped and the
        * panel would stay blank. */
       const pending = React.useRef([]);
+      /* Output accumulated between animation frames, plus the frame handle that
+       * will flush it. Keeping the buffer here (not in the stream effect) lets
+       * one write cover every SSE frame that arrived in the same frame. */
+      const pendingOutput = React.useRef('');
+      const pendingReset = React.useRef(false);
+      const flushHandle = React.useRef(0);
 
       /* Mount the emulator once per conversation. Re-keying the component on a
        * session switch unmounts it, which drops this state with it. */
@@ -594,18 +600,47 @@ window.__ModuleLoader__.load({
           }
           if (frame.type === 'screen' || frame.type === 'output') {
             const data = frame.data ?? '';
-            const applyTo = (instance) => {
-              if (frame.type === 'screen') instance.reset();
-              if (data !== '') instance.write(data);
-            };
             const instance = term.current;
             if (instance === null) {
-              pending.current.push(applyTo);
+              /* Not mounted yet: queue the apply step so nothing is lost. */
+              pending.current.push((target) => {
+                if (frame.type === 'screen') target.reset();
+                if (data !== '') target.write(data);
+              });
               return;
             }
-            applyTo(instance);
+            /* Coalesce into one write per animation frame.
+             *
+             * A chatty command arrives as many SSE frames, and calling
+             * `instance.write` for each one queues a parse per frame inside
+             * xterm. The renderer then falls further and further behind the
+             * stream — the panel shows old bytes long after the command has
+             * finished, which is the "buffer lag" this is here to avoid.
+             * Concatenating first means the emulator parses one larger chunk
+             * instead of hundreds of tiny ones, and the page can never build
+             * a backlog of its own. */
+            if (frame.type === 'screen') {
+              /* A full-screen replay supersedes anything still queued. */
+              pendingOutput.current = data;
+              pendingReset.current = true;
+            } else {
+              pendingOutput.current += data;
+            }
             if (data !== '') setHasOutput(true);
             setError(null);
+            if (flushHandle.current === 0) {
+              flushHandle.current = window.requestAnimationFrame(() => {
+                flushHandle.current = 0;
+                const target = term.current;
+                const buffered = pendingOutput.current;
+                const doReset = pendingReset.current;
+                pendingOutput.current = '';
+                pendingReset.current = false;
+                if (target === null || buffered === '') return;
+                if (doReset) target.reset();
+                target.write(buffered);
+              });
+            }
           } else if (frame.type === 'state') {
             setSnapshot(frame);
           } else if (frame.type === 'note') {
@@ -615,6 +650,15 @@ window.__ModuleLoader__.load({
         return () => {
           disposed = true;
           source?.close();
+          /* Drop the buffered bytes and cancel the pending flush: this effect
+           * belongs to the session being torn down, and a late frame must not
+           * paint into the next one. */
+          if (flushHandle.current !== 0) {
+            window.cancelAnimationFrame(flushHandle.current);
+            flushHandle.current = 0;
+          }
+          pendingOutput.current = '';
+          pendingReset.current = false;
         };
       }, [sessionId]);
 
@@ -790,8 +834,12 @@ window.__ModuleLoader__.load({
               className: 'lvt-pill',
               key: 'state',
               /* shell and cwd left the bar's flow (they wrapped the toolbar in
-               * a narrow sidebar); the full paths live on the pill's tooltip. */
-              title: [snapshot.shell, snapshot.cwd].filter((value) => value !== undefined && value !== null).join(' · '),
+               * a narrow sidebar); the full paths live on the pill's tooltip.
+               * The build tag makes it possible to tell from the running page
+               * whether a client change has actually been loaded: the module is
+               * served from a Host-side snapshot, so a plain reload can keep
+               * showing old code. */
+              title: `${[snapshot.shell, snapshot.cwd].filter((value) => value !== undefined && value !== null).join(' · ')} [raf-batch-1]`,
             },
             h('span', { className: 'lvt-dot', 'data-state': snapshot.state }),
             stateLabel,

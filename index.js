@@ -61,14 +61,30 @@ const VENDOR_PATH = '/live-terminal/vendor';
 const SCROLLBACK = 2000;
 /** Output a tool returns by default; longer results are elided in the middle. */
 const DEFAULT_LIMIT = 6_000;
-/** Quiet window that ends a `live_terminal_run` wait. */
-const IDLE_MS = 1200;
+/** Quiet window that ends a `live_terminal_run` wait.
+ *
+ * This is the granularity at which "is the command done?" is re-asked, so it is
+ * also the floor on how long a finished command can sit before its result comes
+ * back. 1200ms made an instant command feel like it took seconds; 400ms keeps
+ * the same total patience (see the window counts below, which are scaled to
+ * match) while noticing completion three times sooner. */
+const IDLE_MS = 400;
 /** Quiet windows tolerated after real output before an interactive program's
- *  transcript is handed back without a prompt. */
-const PROMPT_GRACE_WINDOWS = 2;
-/** Quiet windows after which a wait gives up even with no recognizable prompt:
- *  the command printed nothing and something is wrong with the anchor. */
-const SILENT_GIVE_UP_WINDOWS = 6;
+ *  transcript is handed back without a prompt. Six windows at 400ms is the
+ *  same 2.4s of patience the old 2 × 1200ms gave. */
+const PROMPT_GRACE_WINDOWS = 6;
+/** Quiet windows after which a wait gives up even with no recognizable prompt.
+ *
+ * This is the budget a SLOW-STARTING command lives on — `npm install`,
+ * `cargo build`, `git fetch`, or anything that thinks before it speaks. It was
+ * 7.2s (6 × 1200ms), which a dependency resolve or a cold compile routinely
+ * exceeds; the wait then returned while the command was still thinking, and the
+ * caller got its echo alone. The overall `waitMs` budget (30s by default) is
+ * the honest ceiling here, so this only exists to stop a wait whose prompt
+ * could never be recognised — not to cut a slow command short.
+ *
+ * 75 × 400ms = 30s, matching the default wait budget. */
+const SILENT_GIVE_UP_WINDOWS = 75;
 /** Quiet window after the last geometry change before the PTY is really resized. */
 const RESIZE_SETTLE_MS = 120;
 /** Longest single wait, whatever the caller asks for. */
@@ -742,6 +758,14 @@ class LiveTerminals {
 
   /**
    * Send one frame to every page watching a conversation.
+   *
+   * `res.write` returning false means the socket's send buffer is full. Ignoring
+   * that is what makes a panel lag further and further behind a chatty command:
+   * the bytes pile up in the Host's own heap instead of applying backpressure to
+   * the producer, so the page keeps receiving a growing backlog long after the
+   * command has finished. Frames are dropped while a stream is congested rather
+   * than queued — the next frame carries newer bytes anyway, and the panel is a
+   * live view, not a transcript.
    * @param rawKey - session key.
    * @param frame - the SSE payload.
    */
@@ -750,8 +774,12 @@ class LiveTerminals {
     if (set === undefined) return;
     const payload = `data: ${JSON.stringify(frame)}\n\n`;
     for (const res of set) {
+      /* A congested stream skips this frame: the newest bytes are what the
+       * panel needs, and every frame it does get is a full snapshot of the
+       * screen once it reconnects. */
+      if (res.lvtCongested === true) continue;
       try {
-        res.write(payload);
+        if (res.write(payload) === false) res.lvtCongested = true;
       } catch {
         set.delete(res);
       }
@@ -989,7 +1017,7 @@ class LiveTerminals {
        *
        * A short bound gives the parser time to consume the chunks that have
        * already arrived without ever inheriting the whole backlog. */
-      await session.screen.drain(60);
+      await session.screen.drain(30);
       /* The prompt probe runs on EVERY pass, not only on a quiet one: output
        * arrives in small chunks, so a command that finishes while its last
        * chunk is still landing would otherwise keep the loop waiting for a
@@ -1312,6 +1340,12 @@ function streamHandler(pool) {
     });
     res.write('retry: 1000\n\n');
     pool.attach(key, res);
+    /* Clears the congestion flag set by `publish` once the socket has room
+     * again. Without this the stream would stay flagged forever after one
+     * burst and never deliver another frame. */
+    res.on('drain', () => {
+      res.lvtCongested = false;
+    });
     const heartbeat = setInterval(() => {
       try {
         res.write(': ping\n\n');
@@ -1506,7 +1540,15 @@ function sliceProduced(text, anchor, command) {
     const wrapped = wrappedEchoEnd(text, command);
     if (wrapped >= 0) return text.slice(wrapped);
   }
-  return sliceAfterAnchor(text, anchor);
+  /* The echo and the prompt row can BOTH have scrolled out of the buffer: a
+   * command whose output is longer than the retained history leaves nothing to
+   * anchor on, and slicing from the last surviving prompt row yields an empty
+   * string. Returning the whole retained screen is worse than perfect but far
+   * better than nothing — the caller sees the newest rows instead of an empty
+   * result. */
+  const anchored = sliceAfterAnchor(text, anchor);
+  if (anchored.trim() !== '') return anchored;
+  return text;
 }
 
 /**
