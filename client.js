@@ -40,6 +40,8 @@ window.__ModuleLoader__.load({
     const STREAM = '/live-terminal/stream';
     const VENDOR = '/live-terminal/vendor';
     const SIGNAL = '/live-terminal/signal';
+    /** Cap on client-side buffered output between frames; overflow triggers a clean snapshot sync. */
+    const MAX_CLIENT_PENDING_BYTES = 131_072;
 
     const zh = {
       panel: '实时终端',
@@ -304,9 +306,9 @@ window.__ModuleLoader__.load({
      * @param props - `t` bound to this plugin's namespace, the conversation id,
      *   and that conversation's working directory when the host knows it.
      */
-    function TerminalPane({ t, sessionId, cwd }) {
+    function TerminalPane({ t, sessionId, cwd, mux }) {
       const [snapshot, setSnapshot] = React.useState({ state: 'idle', pid: null, cwd: null });
-      const [connected, setConnected] = React.useState(false);
+      const [connected, setConnected] = React.useState(() => mux?.isConnected?.() ?? false);
       const [error, setError] = React.useState(null);
       const [busy, setBusy] = React.useState(false);
       const [note, setNote] = React.useState(null);
@@ -325,10 +327,26 @@ window.__ModuleLoader__.load({
        * may reach the PTY. A deadline rather than a one-shot flag because one
        * toggle can surface more than one resize notification. */
       const skipSendUntilRef = React.useRef(0);
+      const rootRef = React.useRef(null);
       const host = React.useRef(null);
       const term = React.useRef(null);
       const stateRef = React.useRef('idle');
       stateRef.current = snapshot.state;
+      const visibleRef = React.useRef(true);
+      const hasOutputRef = React.useRef(false);
+      const hasErrorRef = React.useRef(false);
+      const lastSyncReqRef = React.useRef(0);
+      const markHasOutput = React.useCallback((value) => {
+        if (hasOutputRef.current === value) return;
+        hasOutputRef.current = value;
+        setHasOutput(value);
+      }, []);
+      const markError = React.useCallback((value) => {
+        const nextHas = value !== null;
+        if (!nextHas && !hasErrorRef.current) return;
+        hasErrorRef.current = nextHas;
+        setError(value);
+      }, []);
       /** Frames that arrived before the emulator finished loading.
        *
        * xterm is a classic script loaded from the plugin's own route, so the
@@ -501,6 +519,7 @@ window.__ModuleLoader__.load({
              * transcript for a width that only exists while the overlay is open.
              * `focusRef` and the `skipSendUntilRef` deadline tell the two apart. */
             resizeObserver = new ResizeObserver(() => {
+              if (!visibleRef.current) return;
               refit();
               if (stateRef.current !== 'running') return;
               /* A focus toggle resizes this element (open and close); the
@@ -578,67 +597,90 @@ window.__ModuleLoader__.load({
         };
       }, [sessionId]);
 
-      /* The raw byte stream for this conversation. */
+      /* Subscribe through the page-level multiplexed SSE stream and pause
+       * rendering whenever this tab or window is hidden in the background. */
       React.useEffect(() => {
-        let source;
         let disposed = false;
-        setHasOutput(false);
-        setConnected(false);
-        source = new EventSource(`${STREAM}?session=${encodeURIComponent(sessionId)}`);
-        source.onopen = () => {
-          if (!disposed) setConnected(true);
-        };
-        source.onerror = () => {
-          if (!disposed) setConnected(false);
-        };
-        source.onmessage = (event) => {
-          let frame;
-          try {
-            frame = JSON.parse(event.data);
-          } catch {
-            return;
+        markHasOutput(false);
+        const measureVisible = () => {
+          if (typeof document !== 'undefined' && document.hidden) return false;
+          const el = rootRef.current;
+          if (el === null || !el.isConnected) return false;
+          if (typeof el.checkVisibility === 'function') {
+            try {
+              if (!el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true })) return false;
+            } catch {
+              /* ignore */
+            }
           }
+          if (el.closest?.('[hidden], [aria-hidden="true"]') !== null) return false;
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+        const initialVisible = measureVisible();
+        visibleRef.current = initialVisible;
+
+        const handleFrame = (frame) => {
+          if (disposed) return;
           if (frame.type === 'screen' || frame.type === 'output') {
+            if (!visibleRef.current) return;
             const data = frame.data ?? '';
             const instance = term.current;
             if (instance === null) {
               /* Not mounted yet: queue the apply step so nothing is lost. */
-              pending.current.push((target) => {
-                if (frame.type === 'screen') target.reset();
-                if (data !== '') target.write(data);
-              });
+              if (frame.type === 'screen') {
+                pending.current = [
+                  (target) => {
+                    target.reset();
+                    if (data !== '') target.write(data);
+                  },
+                ];
+              } else if (data !== '') {
+                pending.current.push((target) => target.write(data));
+              }
+              if (data !== '') markHasOutput(true);
+              markError(null);
               return;
             }
-            /* Coalesce into one write per animation frame.
-             *
-             * A chatty command arrives as many SSE frames, and calling
-             * `instance.write` for each one queues a parse per frame inside
-             * xterm. The renderer then falls further and further behind the
-             * stream — the panel shows old bytes long after the command has
-             * finished, which is the "buffer lag" this is here to avoid.
-             * Concatenating first means the emulator parses one larger chunk
-             * instead of hundreds of tiny ones, and the page can never build
-             * a backlog of its own. */
+            /* Coalesce into one write per animation frame, bounded by MAX_CLIENT_PENDING_BYTES. */
             if (frame.type === 'screen') {
-              /* A full-screen replay supersedes anything still queued. */
               pendingOutput.current = data;
               pendingReset.current = true;
             } else {
+              if (pendingOutput.current.length + data.length > MAX_CLIENT_PENDING_BYTES) {
+                pendingOutput.current = '';
+                pendingReset.current = false;
+                if (flushHandle.current !== 0) {
+                  window.cancelAnimationFrame(flushHandle.current);
+                  flushHandle.current = 0;
+                }
+                const now = Date.now();
+                if (now - lastSyncReqRef.current >= 250) {
+                  lastSyncReqRef.current = now;
+                  mux?.requestSync?.(sessionId);
+                }
+                return;
+              }
               pendingOutput.current += data;
             }
-            if (data !== '') setHasOutput(true);
-            setError(null);
+            if (data !== '') markHasOutput(true);
+            markError(null);
             if (flushHandle.current === 0) {
               flushHandle.current = window.requestAnimationFrame(() => {
                 flushHandle.current = 0;
+                if (!visibleRef.current) {
+                  pendingOutput.current = '';
+                  pendingReset.current = false;
+                  return;
+                }
                 const target = term.current;
                 const buffered = pendingOutput.current;
                 const doReset = pendingReset.current;
                 pendingOutput.current = '';
                 pendingReset.current = false;
-                if (target === null || buffered === '') return;
+                if (target === null || (!doReset && buffered === '')) return;
                 if (doReset) target.reset();
-                target.write(buffered);
+                if (buffered !== '') target.write(buffered);
               });
             }
           } else if (frame.type === 'state') {
@@ -647,12 +689,67 @@ window.__ModuleLoader__.load({
             setNote({ text: frame.text, at: frame.at });
           }
         };
+
+        let paneEntry;
+        let detachConn;
+        let legacySource;
+        if (mux !== undefined) {
+          setConnected(mux.isConnected());
+          detachConn = mux.subscribeConnection((isConn) => {
+            if (!disposed) setConnected(isConn);
+          });
+          paneEntry = mux.registerPane(sessionId, initialVisible, handleFrame);
+        } else {
+          /* Fallback if rendered without mux. */
+          setConnected(false);
+          legacySource = new EventSource(`${STREAM}?session=${encodeURIComponent(sessionId)}`);
+          legacySource.onopen = () => { if (!disposed) setConnected(true); };
+          legacySource.onerror = () => { if (!disposed) setConnected(false); };
+          legacySource.onmessage = (event) => {
+            try { handleFrame(JSON.parse(event.data)); } catch { /* ignore */ }
+          };
+        }
+
+        const updateVisibility = () => {
+          if (disposed) return;
+          const next = measureVisible();
+          if (next === visibleRef.current) return;
+          visibleRef.current = next;
+          if (!next) {
+            if (flushHandle.current !== 0) {
+              window.cancelAnimationFrame(flushHandle.current);
+              flushHandle.current = 0;
+            }
+            pendingOutput.current = '';
+            pendingReset.current = false;
+          } else {
+            window.requestAnimationFrame(() => {
+              if (!disposed && visibleRef.current) fitRef.current?.();
+            });
+          }
+          if (paneEntry !== undefined) mux.setVisible(paneEntry, next);
+        };
+
+        let io;
+        let ro;
+        if (typeof IntersectionObserver !== 'undefined' && rootRef.current !== null) {
+          io = new IntersectionObserver(() => updateVisibility(), { threshold: 0 });
+          io.observe(rootRef.current);
+        }
+        if (typeof ResizeObserver !== 'undefined' && rootRef.current !== null) {
+          ro = new ResizeObserver(() => updateVisibility());
+          ro.observe(rootRef.current);
+        }
+        document.addEventListener('visibilitychange', updateVisibility);
+
         return () => {
           disposed = true;
-          source?.close();
-          /* Drop the buffered bytes and cancel the pending flush: this effect
-           * belongs to the session being torn down, and a late frame must not
-           * paint into the next one. */
+          io?.disconnect();
+          ro?.disconnect();
+          document.removeEventListener('visibilitychange', updateVisibility);
+          detachConn?.();
+          paneEntry?.unregister?.();
+          legacySource?.close();
           if (flushHandle.current !== 0) {
             window.cancelAnimationFrame(flushHandle.current);
             flushHandle.current = 0;
@@ -660,7 +757,7 @@ window.__ModuleLoader__.load({
           pendingOutput.current = '';
           pendingReset.current = false;
         };
-      }, [sessionId]);
+      }, [sessionId, mux, markHasOutput, markError]);
 
       /* Seed the state line once, so it is right before the first frame lands. */
       React.useEffect(() => {
@@ -671,12 +768,12 @@ window.__ModuleLoader__.load({
             if (!cancelled && payload?.state !== undefined) setSnapshot(payload);
           })
           .catch(() => {
-            if (!cancelled) setError(new Error('host'));
+            if (!cancelled) markError(new Error('host'));
           });
         return () => {
           cancelled = true;
         };
-      }, [sessionId]);
+      }, [sessionId, markError]);
 
       const act = React.useCallback(
         async (body) => {
@@ -684,16 +781,16 @@ window.__ModuleLoader__.load({
           try {
             const payload = await control(sessionId, body);
             if (payload?.state !== undefined) setSnapshot(payload);
-            setError(null);
+            markError(null);
             return payload;
           } catch (failure) {
-            setError(failure instanceof Error ? failure.message : String(failure));
+            markError(failure instanceof Error ? failure.message : String(failure));
             return undefined;
           } finally {
             setBusy(false);
           }
         },
-        [sessionId],
+        [sessionId, markError],
       );
 
       const running = snapshot.state === 'running';
@@ -719,6 +816,7 @@ window.__ModuleLoader__.load({
       const startRef = React.useRef(null);
       startRef.current = () => {
         const instance = term.current;
+        const wasIdle = stateRef.current === 'idle';
         void act({
           action: 'start',
           cols: instance?.cols ?? 100,
@@ -726,8 +824,8 @@ window.__ModuleLoader__.load({
           cwd,
           restart: snapshot.state !== 'idle',
         }).then((payload) => {
-          if (payload !== undefined) {
-            setHasOutput(false);
+          if (payload !== undefined && !wasIdle) {
+            markHasOutput(false);
             term.current?.reset();
           }
         });
@@ -823,7 +921,7 @@ window.__ModuleLoader__.load({
 
       return h(
         'div',
-        { className: 'lvt-root' },
+        { className: 'lvt-root', ref: rootRef },
         h('style', { key: 'style' }, CSS),
         h(
           'div',
@@ -839,7 +937,7 @@ window.__ModuleLoader__.load({
                * whether a client change has actually been loaded: the module is
                * served from a Host-side snapshot, so a plain reload can keep
                * showing old code. */
-              title: `${[snapshot.shell, snapshot.cwd].filter((value) => value !== undefined && value !== null).join(' · ')} [raf-batch-1]`,
+              title: `${[snapshot.shell, snapshot.cwd].filter((value) => value !== undefined && value !== null).join(' · ')} [mux-opt-1]`,
             },
             h('span', { className: 'lvt-dot', 'data-state': snapshot.state }),
             stateLabel,
@@ -894,7 +992,7 @@ window.__ModuleLoader__.load({
                      * settle the emulator back to a neutral state. */
                     instance?.clear();
                     instance?.reset();
-                    setHasOutput(false);
+                    markHasOutput(false);
                     return;
                   }
                   /* The Host owns the decision: at a shell prompt it types the
@@ -906,7 +1004,7 @@ window.__ModuleLoader__.load({
                   void act({ action: 'clear' }).then((payload) => {
                     if (payload === undefined) return;
                     instance?.clear();
-                    setHasOutput(false);
+                    markHasOutput(false);
                   });
                 },
               },
@@ -1007,6 +1105,79 @@ window.__ModuleLoader__.load({
          * to the Host (`action: 'trace'`), which is how a page-side failure
          * becomes visible in `/live-terminal?diag=1` instead of guessing.
          */
+        const clientId =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `lvt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+        /** sessionId -> Set<{ sessionId, visible, onFrame }> */
+        const muxPanes = new Map();
+        const connListeners = new Set();
+        let muxConnected = false;
+        const setMuxConnected = (next) => {
+          if (muxConnected === next) return;
+          muxConnected = next;
+          for (const listener of [...connListeners]) {
+            try { listener(next); } catch { /* ignore */ }
+          }
+        };
+        const sessionAggVisible = (sessionId) => {
+          const set = muxPanes.get(sessionId);
+          if (set === undefined) return false;
+          for (const entry of set) if (entry.visible) return true;
+          return false;
+        };
+        const mux = {
+          isConnected: () => muxConnected,
+          subscribeConnection: (listener) => {
+            connListeners.add(listener);
+            return () => connListeners.delete(listener);
+          },
+          registerPane: (sessionId, visible, onFrame) => {
+            let set = muxPanes.get(sessionId);
+            if (set === undefined) {
+              set = new Set();
+              muxPanes.set(sessionId, set);
+            }
+            const prevAgg = sessionAggVisible(sessionId);
+            const entry = {
+              sessionId,
+              visible,
+              onFrame,
+              unregister: () => {
+                const current = muxPanes.get(sessionId);
+                if (current === undefined) return;
+                current.delete(entry);
+                if (current.size === 0) {
+                  muxPanes.delete(sessionId);
+                  void control(sessionId, { action: 'unwatch', clientId }).catch(() => undefined);
+                } else {
+                  const nextAgg = sessionAggVisible(sessionId);
+                  if (!nextAgg) {
+                    void control(sessionId, { action: 'watch', clientId, visible: false }).catch(() => undefined);
+                  }
+                }
+              },
+            };
+            set.add(entry);
+            const nextAgg = sessionAggVisible(sessionId);
+            if (set.size === 1 || nextAgg !== prevAgg) {
+              void control(sessionId, { action: 'watch', clientId, visible: nextAgg }).catch(() => undefined);
+            }
+            return entry;
+          },
+          setVisible: (entry, visible) => {
+            const prevAgg = sessionAggVisible(entry.sessionId);
+            entry.visible = visible;
+            const nextAgg = sessionAggVisible(entry.sessionId);
+            if (nextAgg !== prevAgg) {
+              void control(entry.sessionId, { action: 'watch', clientId, visible: nextAgg }).catch(() => undefined);
+            }
+          },
+          requestSync: (sessionId) => {
+            void control(sessionId, { action: 'sync', clientId }).catch(() => undefined);
+          },
+        };
+
         ctx.effect(() => {
           let source;
           let disposed = false;
@@ -1017,14 +1188,27 @@ window.__ModuleLoader__.load({
           const connect = () => {
             if (disposed) return;
             try {
-              source = new EventSource(`${SIGNAL}?ping=1`);
+              source = new EventSource(`${SIGNAL}?clientId=${encodeURIComponent(clientId)}`);
             } catch (failure) {
+              setMuxConnected(false);
               trace(`construct failed: ${String(failure?.message ?? failure)}`);
               retry = setTimeout(connect, 4000);
               return;
             }
-            source.onopen = () => trace('open');
+            source.onopen = () => {
+              if (disposed) return;
+              setMuxConnected(true);
+              trace('open');
+              if (muxPanes.size > 0) {
+                const sessions = [...muxPanes.keys()].map((session) => ({
+                  session,
+                  visible: sessionAggVisible(session),
+                }));
+                void control('', { action: 'syncAll', clientId, sessions }).catch(() => undefined);
+              }
+            };
             source.onerror = () => {
+              setMuxConnected(false);
               trace(`error (readyState ${source.readyState})`);
               try {
                 source.close();
@@ -1041,36 +1225,32 @@ window.__ModuleLoader__.load({
               } catch {
                 return;
               }
-              if (frame?.type !== 'open') return;
-              /* One surface, and it is DSH's own right sidebar — the entry that
-               * exists whether or not Better Sidebar is installed. This is the
-               * only registration the plugin makes, so the panel can never be
-               * duplicated and can never disappear with a third-party plugin.
-               *
-               * `openTabIn` rather than `openTab`: the latter takes the session
-               * currently adopted to the column, which is nobody while the
-               * column is hidden, so it silently does nothing — the one case
-               * this signal exists for. */
-              const dshRight = dshRightController;
-              /* No "already active" guard here: the Host only signals when NO
-               * page is subscribed to this conversation's stream, which means
-               * the tab component is not mounted — nothing is visible and there
-               * is no focus to steal. */
-              try {
-                if (dshRight !== undefined && typeof dshRight.openTabIn === 'function') {
-                  dshRight.openTabIn(frame.session, DSH_TAB_KIND, { replaceTab: true });
-                  trace(`open requested for ${frame.session} (dsh-sidebar)`);
-                } else {
-                  trace(`no sidebar surface for ${frame.session}`);
+              if (frame?.type === 'open') {
+                const dshRight = dshRightController;
+                try {
+                  if (dshRight !== undefined && typeof dshRight.openTabIn === 'function') {
+                    dshRight.openTabIn(frame.session, DSH_TAB_KIND, { replaceTab: true });
+                    trace(`open requested for ${frame.session} (dsh-sidebar)`);
+                  } else {
+                    trace(`no sidebar surface for ${frame.session}`);
+                  }
+                } catch (failure) {
+                  trace(`open failed: ${String(failure?.message ?? failure)}`);
                 }
-              } catch (failure) {
-                trace(`open failed: ${String(failure?.message ?? failure)}`);
+                return;
+              }
+              if (typeof frame?.session === 'string') {
+                const set = muxPanes.get(frame.session);
+                if (set !== undefined) {
+                  for (const entry of [...set]) entry.onFrame(frame);
+                }
               }
             };
           };
           connect();
           return () => {
             disposed = true;
+            setMuxConnected(false);
             clearTimeout(retry);
             try {
               source?.close();
@@ -1297,7 +1477,7 @@ window.__ModuleLoader__.load({
                       inject: (sessionId) => ({ sessionId }),
                     },
                     ({ sessionId }) =>
-                      h(TerminalPane, { key: sessionId, t, sessionId: sessionId ?? '' }),
+                      h(TerminalPane, { key: sessionId, t, sessionId: sessionId ?? '', mux }),
                   ),
                 ),
               'live-terminal: dsh tab body',

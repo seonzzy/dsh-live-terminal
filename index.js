@@ -59,6 +59,11 @@ const VENDOR_PATH = '/live-terminal/vendor';
  *  (Measured: a full 5000-row buffer made a single `text()` call cost ~2.3ms,
  *  which the wait loop used to pay on every output chunk.) */
 const SCROLLBACK = 2000;
+/** Scrollback serialized to the browser panel (matches client xterm scrollback). */
+const CLIENT_SCROLLBACK = 500;
+/** Batching window and byte cap for feeding PTY chunks into headless xterm. */
+const SCREEN_BATCH_MS = 12;
+const SCREEN_BATCH_MAX_BYTES = 65_536;
 /** Output a tool returns by default; longer results are elided in the middle. */
 const DEFAULT_LIMIT = 6_000;
 /** Quiet window that ends a `live_terminal_run` wait.
@@ -91,8 +96,13 @@ const RESIZE_SETTLE_MS = 120;
 const MAX_WAIT_MS = 180_000;
 /** Longest single input accepted from the page. */
 const MAX_INPUT_BYTES = 65_536;
-/** Coalescing window for output frames, so `dir /s` cannot flood the page. */
+/** Coalescing window and byte cap for output frames, so `dir /s` cannot flood the page. */
 const FLUSH_DELAY_MS = 16;
+const MAX_FRAME_BYTES = 65_536;
+/** Throttle for waking `collect()` waiters during high-throughput bursts. */
+const NOTIFY_THROTTLE_MS = 30;
+/** Minimum interval between fallback screen snapshots during sustained bursts. */
+const SNAPSHOT_THROTTLE_MS = 250;
 /** How many conversations may hold a live shell at once before the oldest goes. */
 const MAX_TERMINALS = 8;
 /** Key used when a caller names no session. */
@@ -222,26 +232,34 @@ class Screen {
      * straight to `terminal.write` finish in about 2 seconds.
      */
     this.pendingWrites = 0;
-    /** Resolvers waiting for the count to reach zero. */
-    this.drainWaiters = [];
+    /** Coalesced PTY bytes waiting to be handed to `terminal.write`. */
+    this.pendingInput = '';
+    this.batchTimer = undefined;
+    /** Resolvers waiting for the count to reach zero (Set prevents timeout leaks). */
+    this.drainWaiters = new Set();
   }
 
-  /** Resolve every waiter once nothing is queued. */
+  /** Resolve every waiter once nothing is queued or pending batching. */
   settleWaiters() {
-    if (this.pendingWrites > 0) return;
-    const waiters = this.drainWaiters;
-    this.drainWaiters = [];
-    for (const resolve of waiters) resolve(true);
+    if (this.pendingWrites > 0 || this.pendingInput !== '') return;
+    if (this.drainWaiters.size === 0) return;
+    const waiters = [...this.drainWaiters];
+    this.drainWaiters.clear();
+    for (const resolve of waiters) resolve();
   }
 
-  /**
-   * Feed raw PTY bytes to the emulator.
-   * @param data - decoded output.
-   */
-  write(data) {
+  /** Flush any batched bytes into the headless emulator immediately. */
+  flushWrite() {
+    if (this.batchTimer !== undefined) {
+      clearTimeout(this.batchTimer);
+      this.batchTimer = undefined;
+    }
+    if (this.pendingInput === '') return;
+    const chunk = this.pendingInput;
+    this.pendingInput = '';
     this.pendingWrites += 1;
     try {
-      this.terminal.write(data, () => {
+      this.terminal.write(chunk, () => {
         this.pendingWrites -= 1;
         this.settleWaiters();
       });
@@ -252,25 +270,49 @@ class Screen {
   }
 
   /**
+   * Feed raw PTY bytes to the emulator, coalescing bursts so multiple
+   * concurrent sessions do not flood the Host event loop with tiny parses.
+   * @param data - decoded output.
+   */
+  write(data) {
+    if (data === '') return;
+    this.pendingInput += data;
+    if (this.pendingInput.length >= SCREEN_BATCH_MAX_BYTES) {
+      this.flushWrite();
+      return;
+    }
+    if (this.batchTimer === undefined) {
+      this.batchTimer = setTimeout(() => {
+        this.batchTimer = undefined;
+        this.flushWrite();
+      }, SCREEN_BATCH_MS);
+      this.batchTimer.unref?.();
+    }
+  }
+
+  /**
    * Resolve when nothing is queued, waiting no longer than `ms`.
    *
-   * This is the replacement for the old promise chain. It never appends a link
-   * to anything the writer walks, so a caller that gives up on the timeout
-   * leaves no residue behind.
+   * Flushes any batched input first so callers never wait on the batch timer.
    * @param ms - upper bound in milliseconds.
    * @returns whether the queue was empty within the bound.
    */
   drain(ms) {
+    this.flushWrite();
     if (this.pendingWrites === 0) return Promise.resolve(true);
     return new Promise((resolve) => {
       let timer;
-      const done = (value) => {
+      const onSettled = () => {
         clearTimeout(timer);
-        resolve(value);
+        this.drainWaiters.delete(onSettled);
+        resolve(true);
       };
-      timer = setTimeout(() => done(false), Math.max(0, ms));
+      timer = setTimeout(() => {
+        this.drainWaiters.delete(onSettled);
+        resolve(false);
+      }, Math.max(0, ms));
       timer.unref?.();
-      this.drainWaiters.push(() => done(true));
+      this.drainWaiters.add(onSettled);
     });
   }
 
@@ -347,11 +389,11 @@ class Screen {
     return '';
   }
 
-  /** Replayable ANSI for a freshly opened page. */
-  serialize() {
+  /** Replayable ANSI for a freshly opened or re-synced page. */
+  serialize(scrollback = CLIENT_SCROLLBACK) {
     if (this.serializeAddon === undefined) return '';
     try {
-      return this.serializeAddon.serialize({ scrollback: SCROLLBACK });
+      return this.serializeAddon.serialize({ scrollback });
     } catch {
       return '';
     }
@@ -363,12 +405,23 @@ class Screen {
    * @param rows - new height.
    */
   resize(cols, rows) {
+    this.flushWrite();
     if (this.terminal.cols === cols && this.terminal.rows === rows) return;
     this.terminal.resize(cols, rows);
   }
 
   /** Release the emulator. */
   dispose() {
+    if (this.batchTimer !== undefined) {
+      clearTimeout(this.batchTimer);
+      this.batchTimer = undefined;
+    }
+    this.pendingInput = '';
+    if (this.drainWaiters.size > 0) {
+      const waiters = [...this.drainWaiters];
+      this.drainWaiters.clear();
+      for (const resolve of waiters) resolve();
+    }
     try {
       this.terminal.dispose();
     } catch {
@@ -460,9 +513,10 @@ class PlainScreen {
     return '';
   }
 
-  /** No replay available. */
+  /** Plain-text replay fallback when no headless emulator is available. */
   serialize() {
-    return '';
+    const content = this.text(0);
+    return content === '' ? '' : content.replace(/\n/g, '\r\n');
   }
 
   /** Track the new size. */
@@ -487,8 +541,10 @@ class LiveSession {
     this.rows = spec.rows;
     this.cwd = spec.cwd;
     this.screen = spec.screen;
-    /** Sends a frame to every page watching this conversation. */
+    /** Sends a frame to every page actively watching this conversation. */
     this.publish = spec.publish;
+    /** Whether at least one visible page is currently subscribed to output. */
+    this.hasActiveSubscribers = spec.hasActiveSubscribers ?? (() => true);
     this.status = 'running';
     this.exitCode = null;
     /** Bytes received, so a waiter can tell "new output" from "still waiting". */
@@ -496,9 +552,16 @@ class LiveSession {
     /** Timestamp of the last output, for eviction of idle shells. */
     this.lastActiveAt = Date.now();
     this.waiters = new Set();
+    this.notifyTimer = undefined;
     /** Bytes not yet shipped to the pages. */
     this.pending = '';
     this.flushTimer = undefined;
+    /** Set when a single flush window exceeds MAX_FRAME_BYTES; degrades to a snapshot. */
+    this.overflowed = false;
+    this.snapshotTimer = undefined;
+    this.snapshotPending = false;
+    this.lastSnapshotAt = 0;
+    this.disposed = false;
     /** Latest requested geometry not yet applied (see {@link requestResize}). */
     this.pendingSize = undefined;
     this.resizeTimer = undefined;
@@ -545,7 +608,21 @@ class LiveSession {
 
   /** Wake everyone waiting for output. */
   notify() {
-    for (const wake of this.waiters) wake();
+    if (this.notifyTimer !== undefined) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = undefined;
+    }
+    for (const wake of [...this.waiters]) wake();
+  }
+
+  /** Throttle waiter wakeups during bursts so `collect()` does not spin per chunk. */
+  scheduleNotify() {
+    if (this.waiters.size === 0 || this.notifyTimer !== undefined) return;
+    this.notifyTimer = setTimeout(() => {
+      this.notifyTimer = undefined;
+      this.notify();
+    }, NOTIFY_THROTTLE_MS);
+    this.notifyTimer.unref?.();
   }
 
   /**
@@ -570,6 +647,29 @@ class LiveSession {
     this.publish?.(this.key, frame);
   }
 
+  /** Ingest one PTY output chunk: always update authoritative screen, only buffer SSE when watched. */
+  pushOutput(data) {
+    this.screen.write(data);
+    this.revision += 1;
+    this.lastActiveAt = Date.now();
+    this.scheduleNotify();
+    if (!this.hasActiveSubscribers()) {
+      if (this.pending !== '') this.pending = '';
+      this.overflowed = false;
+      return;
+    }
+    if (this.overflowed) {
+      this.scheduleFlush();
+      return;
+    }
+    this.pending += data;
+    if (this.pending.length >= MAX_FRAME_BYTES) {
+      this.pending = '';
+      this.overflowed = true;
+    }
+    this.scheduleFlush();
+  }
+
   /** Coalesce raw output onto the next frame. */
   scheduleFlush() {
     if (this.flushTimer !== undefined) return;
@@ -580,8 +680,38 @@ class LiveSession {
     this.flushTimer.unref?.();
   }
 
-  /** Ship queued bytes as one raw frame. */
+  /** Schedule a throttled screen snapshot when a burst overflows a single frame. */
+  scheduleSnapshot() {
+    if (this.disposed || this.snapshotPending || !this.hasActiveSubscribers()) return;
+    this.snapshotPending = true;
+    const elapsed = Date.now() - this.lastSnapshotAt;
+    const delay = Math.max(0, SNAPSHOT_THROTTLE_MS - elapsed);
+    const run = async () => {
+      this.snapshotTimer = undefined;
+      this.snapshotPending = false;
+      if (this.disposed || !this.hasActiveSubscribers()) return;
+      await this.screen.drain(250);
+      if (this.disposed || !this.hasActiveSubscribers()) return;
+      const replay = this.screen.serialize(CLIENT_SCROLLBACK);
+      this.lastSnapshotAt = Date.now();
+      this.broadcast({ type: 'screen', data: replay });
+    };
+    if (delay === 0) {
+      void run();
+    } else {
+      this.snapshotTimer = setTimeout(() => { void run(); }, delay);
+      this.snapshotTimer.unref?.();
+    }
+  }
+
+  /** Ship queued bytes as one raw frame, or degrade to a snapshot on burst overflow. */
   flush() {
+    if (this.overflowed) {
+      this.overflowed = false;
+      this.pending = '';
+      this.scheduleSnapshot();
+      return;
+    }
     if (this.pending === '') return;
     const data = this.pending;
     this.pending = '';
@@ -684,11 +814,17 @@ class LiveSession {
 
   /** Release the PTY, the pages, and the screen. */
   async dispose() {
+    this.disposed = true;
     if (this.flushTimer !== undefined) clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
+    if (this.notifyTimer !== undefined) clearTimeout(this.notifyTimer);
+    this.notifyTimer = undefined;
+    if (this.snapshotTimer !== undefined) clearTimeout(this.snapshotTimer);
+    this.snapshotTimer = undefined;
     if (this.resizeTimer !== undefined) clearTimeout(this.resizeTimer);
     this.resizeTimer = undefined;
     this.pendingSize = undefined;
+    this.notify();
     try {
       await this.handle.terminate();
     } catch {
@@ -711,16 +847,10 @@ class LiveTerminals {
     this.options = options;
     /** sessionKey -> { session, opening }. */
     this.entries = new Map();
-    /**
-     * sessionKey -> pages watching that conversation.
-     *
-     * Kept on the pool rather than on a session because a page usually connects
-     * BEFORE any terminal exists: the tab opens, subscribes, and only then does
-     * the user (or the model) start a shell. A subscriber set owned by the
-     * session would be empty at subscribe time and the terminal would come up
-     * talking to nobody.
-     */
+    /** Legacy per-session SSE subscribers (`/live-terminal/stream`). */
     this.pages = new Map();
+    /** Optional multiplexed page hub (`ClientHub`). */
+    this.hub = options.hub;
   }
 
   /** Normalize a caller-supplied session key. */
@@ -728,11 +858,21 @@ class LiveTerminals {
     return typeof raw === 'string' && raw.length > 0 ? raw : DEFAULT_KEY;
   }
 
-  /**
-   * Attach one page to a conversation.
-   * @param rawKey - session key.
-   * @param res - the SSE response.
-   */
+  /** Whether any page has mounted a tab for this conversation (visible or background). */
+  isWatched(rawKey) {
+    const key = LiveTerminals.key(rawKey);
+    if ((this.pages.get(key)?.size ?? 0) > 0) return true;
+    return this.hub?.isMounted(key) === true;
+  }
+
+  /** Whether any visible page is actively receiving output frames for this conversation. */
+  hasActiveSubscribers(rawKey) {
+    const key = LiveTerminals.key(rawKey);
+    if ((this.pages.get(key)?.size ?? 0) > 0) return true;
+    return this.hub?.hasActive(key) === true;
+  }
+
+  /** Attach one legacy `/live-terminal/stream` page to a conversation. */
   attach(rawKey, res) {
     const key = LiveTerminals.key(rawKey);
     let set = this.pages.get(key);
@@ -743,11 +883,7 @@ class LiveTerminals {
     set.add(res);
   }
 
-  /**
-   * Detach one page.
-   * @param rawKey - session key.
-   * @param res - the SSE response.
-   */
+  /** Detach one legacy `/live-terminal/stream` page. */
   detach(rawKey, res) {
     const key = LiveTerminals.key(rawKey);
     const set = this.pages.get(key);
@@ -757,33 +893,42 @@ class LiveTerminals {
   }
 
   /**
-   * Send one frame to every page watching a conversation.
+   * Send one frame to every active page watching a conversation.
    *
-   * `res.write` returning false means the socket's send buffer is full. Ignoring
-   * that is what makes a panel lag further and further behind a chatty command:
-   * the bytes pile up in the Host's own heap instead of applying backpressure to
-   * the producer, so the page keeps receiving a growing backlog long after the
-   * command has finished. Frames are dropped while a stream is congested rather
-   * than queued — the next frame carries newer bytes anyway, and the panel is a
-   * live view, not a transcript.
+   * Skips JSON serialization completely when no active subscriber exists or
+   * when every subscriber socket is currently congested. Congested streams
+   * receive a fresh screen snapshot once their socket drains.
    * @param rawKey - session key.
    * @param frame - the SSE payload.
    */
   publish(rawKey, frame) {
-    const set = this.pages.get(LiveTerminals.key(rawKey));
-    if (set === undefined) return;
-    const payload = `data: ${JSON.stringify(frame)}\n\n`;
-    for (const res of set) {
-      /* A congested stream skips this frame: the newest bytes are what the
-       * panel needs, and every frame it does get is a full snapshot of the
-       * screen once it reconnects. */
-      if (res.lvtCongested === true) continue;
-      try {
-        if (res.write(payload) === false) res.lvtCongested = true;
-      } catch {
-        set.delete(res);
+    const key = LiveTerminals.key(rawKey);
+    const legacySet = this.pages.get(key);
+    if (legacySet !== undefined && legacySet.size > 0) {
+      let anyReady = false;
+      for (const res of legacySet) {
+        if (res.lvtCongested !== true) { anyReady = true; break; }
+      }
+      if (anyReady) {
+        const payload = `data: ${JSON.stringify(frame)}\n\n`;
+        for (const res of legacySet) {
+          if (res.lvtCongested === true) {
+            res.lvtMissed = true;
+            continue;
+          }
+          try {
+            if (res.write(payload) === false) {
+              res.lvtCongested = true;
+            }
+          } catch {
+            legacySet.delete(res);
+          }
+        }
+      } else {
+        for (const res of legacySet) res.lvtMissed = true;
       }
     }
+    this.hub?.publishSession(key, frame);
   }
 
   /** The live session for one key, if any. */
@@ -886,17 +1031,12 @@ class LiveTerminals {
         cwd: directory,
         screen: this.makeScreen(cols, rows),
         publish: (sessionKey, frame) => this.publish(sessionKey, frame),
+        hasActiveSubscribers: () => this.hasActiveSubscribers(key),
       });
       pending.session = session;
       handle.output.setEncoding('utf8');
       handle.output.on('data', (chunk) => {
-        const data = String(chunk);
-        session.screen.write(data);
-        session.revision += 1;
-        session.lastActiveAt = Date.now();
-        session.pending += data;
-        session.scheduleFlush();
-        session.notify();
+        session.pushOutput(String(chunk));
       });
       handle.done.then(
         (outcome) => {
@@ -922,9 +1062,12 @@ class LiveTerminals {
        * The pending byte buffer is dropped first: those bytes are already part
        * of the snapshot, and shipping both would draw the opening lines twice. */
       session.pending = '';
-      await session.screen.settled;
-      const replay = session.screen.serialize();
-      if (replay !== '') this.publish(key, { type: 'screen', data: replay });
+      session.overflowed = false;
+      if (this.hasActiveSubscribers(key)) {
+        await session.screen.drain(250);
+        const replay = session.screen.serialize(CLIENT_SCROLLBACK);
+        if (replay !== '') this.publish(key, { type: 'screen', data: replay });
+      }
       return session;
     })();
     this.entries.set(key, pending);
@@ -1082,8 +1225,7 @@ class LiveTerminals {
     const resized = session.flushResize();
     await session.screen.drain(250);
     if (resized) await session.waitForOutput(Date.now() + 250);
-    const before = session.screen.text(0);
-    const anchor = before.slice(before.lastIndexOf('\n') + 1);
+    const anchor = session.screen.lastLine();
     session.lastActiveAt = Date.now();
     await session.handle.write(`${text}\r`);
     const deadline = Date.now() + clampInt(options.waitMs, 500, MAX_WAIT_MS, 30_000);
@@ -1150,18 +1292,211 @@ class LiveTerminals {
  */
 class SignalChannel {
   constructor() {
-    /** @type {Set<import('node:http').ServerResponse>} */
-    this.clients = new Set();
+    /** clientId -> { id, res, mounted: Set<string>, active: Set<string>, congested: boolean, missed: Set<string>, orphanTimer } */
+    this.clients = new Map();
+    this.anonSeq = 0;
+    /** Bound after pool creation so watch/sync/drain can push snapshots. */
+    this.pool = undefined;
   }
 
-  /** Attach one page. */
-  attach(res) {
-    this.clients.add(res);
+  /** Bind the terminal pool for on-demand snapshot replay. */
+  bindPool(pool) {
+    this.pool = pool;
   }
 
-  /** Detach one page. */
-  detach(res) {
-    this.clients.delete(res);
+  /** Ensure a client record exists (handles watch POST arriving before SSE connects). */
+  ensureClient(clientId) {
+    let record = this.clients.get(clientId);
+    if (record === undefined) {
+      record = {
+        id: clientId,
+        res: undefined,
+        mounted: new Set(),
+        active: new Set(),
+        congested: false,
+        missed: new Set(),
+        orphanTimer: undefined,
+      };
+      this.clients.set(clientId, record);
+    }
+    if (record.res === undefined && record.orphanTimer === undefined) {
+      record.orphanTimer = setTimeout(() => {
+        record.orphanTimer = undefined;
+        if (record.res === undefined) this.clients.delete(clientId);
+      }, 30_000);
+      record.orphanTimer.unref?.();
+    }
+    return record;
+  }
+
+  /** Attach one page SSE response. */
+  attach(res, rawClientId) {
+    const clientId = typeof rawClientId === 'string' && rawClientId !== '' ? rawClientId : `__anon_${++this.anonSeq}`;
+    const record = this.ensureClient(clientId);
+    if (record.orphanTimer !== undefined) {
+      clearTimeout(record.orphanTimer);
+      record.orphanTimer = undefined;
+    }
+    if (record.res !== undefined && record.res !== res) {
+      try { record.res.end(); } catch { /* already closed */ }
+    }
+    record.res = res;
+    record.congested = false;
+    record.missed.clear();
+    res.on('drain', () => {
+      if (record.res !== res) return;
+      record.congested = false;
+      if (record.missed.size === 0) return;
+      const keys = [...record.missed];
+      record.missed.clear();
+      for (const key of keys) {
+        if (record.active.has(key)) void this.sendSnapshot(record, key, false);
+      }
+    });
+    /* If watch POSTs arrived before SSE finished connecting, replay active panes now. */
+    for (const key of record.active) {
+      void this.sendSnapshot(record, key, true);
+    }
+    return clientId;
+  }
+
+  /** Detach one page SSE response. */
+  detach(clientId, res) {
+    const record = this.clients.get(clientId);
+    if (record === undefined || record.res !== res) return;
+    if (record.orphanTimer !== undefined) clearTimeout(record.orphanTimer);
+    this.clients.delete(clientId);
+  }
+
+  /** Whether any connected or pending page has mounted a tab for `key`. */
+  isMounted(key) {
+    for (const record of this.clients.values()) {
+      if (record.mounted.has(key)) return true;
+    }
+    return false;
+  }
+
+  /** Whether any connected page is actively viewing `key`. */
+  hasActive(key) {
+    for (const record of this.clients.values()) {
+      if (record.res !== undefined && record.active.has(key)) return true;
+    }
+    return false;
+  }
+
+  /** Update watch state for one session on one page. */
+  watch(clientId, rawKey, visible) {
+    if (typeof clientId !== 'string' || clientId === '') return;
+    const key = LiveTerminals.key(rawKey);
+    const record = this.ensureClient(clientId);
+    record.mounted.add(key);
+    if (visible) {
+      const becameActive = !record.active.has(key);
+      record.active.add(key);
+      if (becameActive && record.res !== undefined) {
+        void this.sendSnapshot(record, key, true);
+      }
+    } else {
+      record.active.delete(key);
+      record.missed.delete(key);
+    }
+  }
+
+  /** Remove watch state when a tab is truly unmounted/closed. */
+  unwatch(clientId, rawKey) {
+    if (typeof clientId !== 'string' || clientId === '') return;
+    const record = this.clients.get(clientId);
+    if (record === undefined) return;
+    const key = LiveTerminals.key(rawKey);
+    record.mounted.delete(key);
+    record.active.delete(key);
+    record.missed.delete(key);
+  }
+
+  /** Reconcile all mounted panes for a page (called on SSE reconnect). */
+  syncAll(clientId, items) {
+    if (typeof clientId !== 'string' || clientId === '') return;
+    const record = this.ensureClient(clientId);
+    record.mounted.clear();
+    record.active.clear();
+    record.missed.clear();
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const key = LiveTerminals.key(item.session);
+      record.mounted.add(key);
+      if (item.visible === true) {
+        record.active.add(key);
+        if (record.res !== undefined) void this.sendSnapshot(record, key, true);
+      }
+    }
+  }
+
+  /** Send a fresh screen + optional state snapshot to one client for one session. */
+  async sendSnapshot(record, key, includeState) {
+    const pool = this.pool;
+    if (pool === undefined || record.res === undefined) return;
+    const session = pool.sessionFor(key);
+    if (session !== undefined) {
+      await session.screen.drain(250);
+      if (record.res === undefined || !record.active.has(key)) return;
+      const replay = session.screen.serialize(CLIENT_SCROLLBACK);
+      this.writeToClient(record, { type: 'screen', session: key, data: replay }, key);
+    }
+    if (includeState && record.res !== undefined && record.active.has(key)) {
+      const snap = session === undefined ? pool.idleSnapshot(key) : session.snapshot();
+      this.writeToClient(record, { type: 'state', ...snap }, key);
+    }
+  }
+
+  /** Write one frame to a single client, tracking backpressure. */
+  writeToClient(record, frame, sessionKey) {
+    const res = record.res;
+    if (res === undefined) return;
+    if (record.congested) {
+      if (sessionKey !== undefined) record.missed.add(sessionKey);
+      return;
+    }
+    try {
+      const payload = `data: ${JSON.stringify(frame)}\n\n`;
+      if (res.write(payload) === false) {
+        record.congested = true;
+      }
+    } catch {
+      this.detach(record.id, res);
+    }
+  }
+
+  /** Publish a session frame to every client actively viewing `key`. */
+  publishSession(key, frame) {
+    if (this.clients.size === 0) return;
+    let targets = null;
+    let anyReady = false;
+    for (const record of this.clients.values()) {
+      if (record.res === undefined || !record.active.has(key)) continue;
+      if (targets === null) targets = [];
+      targets.push(record);
+      if (!record.congested) anyReady = true;
+    }
+    if (targets === null) return;
+    if (!anyReady) {
+      for (const record of targets) record.missed.add(key);
+      return;
+    }
+    const payload = `data: ${JSON.stringify({ ...frame, session: key })}\n\n`;
+    for (const record of targets) {
+      if (record.congested) {
+        record.missed.add(key);
+        continue;
+      }
+      try {
+        if (record.res.write(payload) === false) {
+          record.congested = true;
+        }
+      } catch {
+        this.detach(record.id, record.res);
+      }
+    }
   }
 
   /**
@@ -1173,28 +1508,28 @@ class SignalChannel {
   }
 
   /**
-   * Send one frame to every connected page.
+   * Send one global frame (e.g. `open` signal) to every connected page.
    * @param frame - the payload.
    */
   publish(frame) {
     if (this.clients.size === 0) return;
     const payload = `data: ${JSON.stringify(frame)}\n\n`;
-    for (const res of this.clients) {
+    for (const record of this.clients.values()) {
+      if (record.res === undefined) continue;
       try {
-        res.write(payload);
+        record.res.write(payload);
       } catch {
-        this.clients.delete(res);
+        this.detach(record.id, record.res);
       }
     }
   }
 
   /** Release every page. */
   dispose() {
-    for (const res of this.clients) {
-      try {
-        res.end();
-      } catch {
-        /* already closed */
+    for (const record of this.clients.values()) {
+      if (record.orphanTimer !== undefined) clearTimeout(record.orphanTimer);
+      if (record.res !== undefined) {
+        try { record.res.end(); } catch { /* already closed */ }
       }
     }
     this.clients.clear();
@@ -1208,7 +1543,7 @@ class SignalChannel {
  * @param diagnostics - reports what the settings page can see for this entry.
  * @param trace - ring buffer recording page-side self-reports.
  */
-function controlHandler(pool, ctx, diagnostics, trace) {
+function controlHandler(pool, ctx, diagnostics, trace, signals) {
   return async (req, res) => {
     const send = (status, payload) => {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
@@ -1245,6 +1580,31 @@ function controlHandler(pool, ctx, diagnostics, trace) {
          * the page is otherwise invisible: the server sees no request at all. */
         trace.push({ at: Date.now(), tag: String(body.tag ?? ''), detail: String(body.detail ?? '').slice(0, 1200) });
         if (trace.length > 12) trace.splice(0, trace.length - 12);
+        send(200, { ok: true });
+        return;
+      }
+      if (action === 'watch') {
+        signals?.watch(body.clientId, key, body.visible !== false);
+        send(200, { ok: true });
+        return;
+      }
+      if (action === 'unwatch') {
+        signals?.unwatch(body.clientId, key);
+        send(200, { ok: true });
+        return;
+      }
+      if (action === 'sync') {
+        if (typeof body.clientId === 'string' && body.clientId !== '') {
+          const record = signals?.clients.get(body.clientId);
+          if (record !== undefined && record.res !== undefined) {
+            void signals.sendSnapshot(record, key, true);
+          }
+        }
+        send(200, { ok: true });
+        return;
+      }
+      if (action === 'syncAll') {
+        signals?.syncAll(body.clientId, body.sessions);
         send(200, { ok: true });
         return;
       }
@@ -1345,6 +1705,19 @@ function streamHandler(pool) {
      * burst and never deliver another frame. */
     res.on('drain', () => {
       res.lvtCongested = false;
+      if (res.lvtMissed !== true) return;
+      res.lvtMissed = false;
+      const current = pool.sessionFor(key);
+      if (current === undefined) return;
+      void (async () => {
+        await current.screen.drain(250);
+        const replay = current.screen.serialize(CLIENT_SCROLLBACK);
+        try {
+          res.write(`data: ${JSON.stringify({ type: 'screen', data: replay })}\n\n`);
+        } catch {
+          /* closed */
+        }
+      })();
     });
     const heartbeat = setInterval(() => {
       try {
@@ -1368,8 +1741,8 @@ function streamHandler(pool) {
       if (session !== undefined) {
         /* Already running: replay the screen so a late or reconnecting page
          * lands on the current view instead of the next live byte. */
-        await session.screen.settled;
-        const replay = session.screen.serialize();
+        await session.screen.drain(250);
+        const replay = session.screen.serialize(CLIENT_SCROLLBACK);
         try {
           if (replay !== '') res.write(`data: ${JSON.stringify({ type: 'screen', data: replay })}\n\n`);
         } catch {
@@ -1387,11 +1760,13 @@ function streamHandler(pool) {
 }
 
 /**
- * Build the panel-signal stream handler.
- * @param channel - the signal channel.
+ * Build the multiplexed page-event stream handler (signals + subscribed terminal frames).
+ * @param channel - the signal/mux channel.
  */
 function signalHandler(channel) {
   return (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const rawClientId = url.searchParams.get('clientId') ?? '';
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-store',
@@ -1399,7 +1774,7 @@ function signalHandler(channel) {
       'x-accel-buffering': 'no',
     });
     res.write('retry: 2000\n\n');
-    channel.attach(res);
+    const clientId = channel.attach(res, rawClientId);
     const heartbeat = setInterval(() => {
       try {
         res.write(': ping\n\n');
@@ -1410,7 +1785,7 @@ function signalHandler(channel) {
     heartbeat.unref?.();
     const leave = () => {
       clearInterval(heartbeat);
-      channel.detach(res);
+      channel.detach(clientId, res);
     };
     /* `res`, not `req`: see streamHandler — a GET request stream is already
      * complete when this runs, so `req.close` would detach immediately. */
@@ -1766,11 +2141,13 @@ export function apply(ctx, config) {
     logger,
     emulator,
     resolveProviders,
-    /* "Unwatched" means no page is subscribed to this conversation's stream —
+    hub: signals,
+    /* "Unwatched" means no page has mounted a tab for this conversation —
      * either the tab was never opened or the right sidebar is closed. */
-    onUnwatched: (key) => autoOpenPanel && (pool.pages.get(LiveTerminals.key(key))?.size ?? 0) === 0,
+    onUnwatched: (key) => autoOpenPanel && !pool.isWatched(key),
     requestOpen: (key) => signals.requestOpen(key),
   });
+  signals.bindPool(pool);
 
   /** Page-side self-reports, newest last (see the `trace` control action). */
   const trace = [];
@@ -1832,6 +2209,7 @@ export function apply(ctx, config) {
     /* Per-conversation page subscribers: a nonzero count means the tab is
      * mounted and watching, which is exactly when an auto-open must NOT fire. */
     pageSubscribers: Object.fromEntries([...pool.pages].map(([key, set]) => [key, set.size])),
+    muxClients: [...signals.clients.values()].map((c) => ({ id: c.id, connected: c.res !== undefined, mounted: [...c.mounted], active: [...c.active], congested: c.congested })),
     signalClients: signals.clients.size,
     /* What the page reports about its own signal connection. */
     pageTrace: trace,
@@ -1849,7 +2227,7 @@ export function apply(ctx, config) {
         return 'entries() unavailable';
       }
     })(),
-  }), trace)) }), 'live-terminal: control route');
+  }), trace, signals)) }), 'live-terminal: control route');
   ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: STREAM_PATH, handler: guard(streamHandler(pool)) }),
     'live-terminal: stream route');
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: VENDOR_PATH, handler: guard(vendorHandler(ctx)) }),
@@ -1978,8 +2356,7 @@ export function apply(ctx, config) {
       const decoded = decodeEscapes(String(args.text));
       await session.screen.drain(250);
       /* Content anchor, same reason as `run`: row numbers drift on a reflow. */
-      const before = session.screen.text(0);
-      const anchor = before.slice(before.lastIndexOf('\n') + 1);
+      const anchor = session.screen.lastLine();
       session.lastActiveAt = Date.now();
       await session.handle.write(args.submit === true ? `${decoded}\r` : decoded);
       session.broadcast({ type: 'note', at: Date.now(), text: `▶ ${JSON.stringify(decoded)}` });
