@@ -2165,11 +2165,29 @@ export function apply(ctx, config) {
    * so they are not affected. On harnesses without the connection service,
    * fall back to a same-origin Origin/Host check so the panel keeps working.
    * ------------------------------------------------------------------ */
-  let connectionService;
+  /* On DSH >=0.3.0, `webServer` enforces `auth: 'required'` before calling a
+   * route handler and hands the admitted `peer` as the 3rd argument. Meanwhile,
+   * `connection.admit()` now reads the split `connection.authentication`
+   * sub-service, which Cordis's traceable proxy rejects unless the injecting
+   * context also injected `connection.authentication` — throwing inside the
+   * route handler and causing `webServer` to reply 400 on every route.
+   *
+   * Trust `peer` when the host already admitted the request; otherwise (DSH
+   * 0.2.x) call `admit(req)` through a context that injects `connection.authentication`
+   * when that sub-service exists. */
+  let baseConnection;
+  let authedConnection;
   ctx.inject(['connection'], (sctx) => {
-    connectionService = sctx.get('connection');
+    baseConnection = sctx.get('connection');
+    sctx.inject(['connection.authentication'], (authCtx) => {
+      authedConnection = authCtx.get('connection');
+      return () => {
+        authedConnection = undefined;
+      };
+    });
     return () => {
-      connectionService = undefined;
+      baseConnection = undefined;
+      authedConnection = undefined;
     };
   });
   const sameOriginFallback = (req) => {
@@ -2183,7 +2201,11 @@ export function apply(ctx, config) {
       return false;
     }
   };
-  const guard = (handler) => (req, res) => {
+  const guard = (handler) => (req, res, peer) => {
+    if (peer !== undefined) {
+      return handler(req, res);
+    }
+    const connectionService = authedConnection ?? baseConnection;
     if (connectionService !== undefined && typeof connectionService.admit === 'function') {
       const admission = connectionService.admit(req);
       if (admission && typeof admission === 'object' && 'rejection' in admission) {
